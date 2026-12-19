@@ -9,6 +9,9 @@ from urllib.parse import urlparse
 
 STATE_FILE = os.environ.get("STATE_FILE", "/data/state.json")
 _lock = threading.RLock()
+_idempotency_cache = {}
+_idempotency_lock = threading.RLock()
+_idempotency_context = threading.local()
 
 def _initial():
     return {"users": {}, "tokens": {}, "data": {}, "fleet": {}, "exposures": [], "plans": []}
@@ -128,31 +131,15 @@ def _exposures():
                 # Exploitation feeds may identify a vulnerable package rather than
                 # carrying the advisory's identifier.
                 refs.add(str(name))
-                is_exploited = bool(refs & exploited) or any(bool(advisory.get(key)) for key in
+                normalized_refs = {value.strip().casefold() for value in refs}
+                normalized_exploited = {value.strip().casefold() for value in exploited}
+                is_exploited = bool(normalized_refs & normalized_exploited) or any(bool(advisory.get(key)) for key in
                     ("exploited", "known_exploited", "actively_exploited", "is_exploited"))
                 risk = severity * likelihood / 100
                 if is_exploited: risk *= 3
-                scans = deployment.get("scans", [])
                 advisory_day = advisory.get("day", 0)
                 opened = advisory_day
-                for scan in scans if isinstance(scans, list) else []:
-                    if not isinstance(scan, dict): continue
-                    scan_day = scan.get("day", 0)
-                    scan_packages = scan.get("packages", [])
-                    if isinstance(scan_packages, dict):
-                        scan_packages = [{"package": k, "version": v} for k, v in scan_packages.items()]
-                    found = any(isinstance(pkg, dict) and pkg.get("package") == name and
-                                _in_range(pkg.get("version"), advisory)
-                                for pkg in scan_packages if isinstance(scan_packages, list))
-                    try:
-                        if found and int(scan_day) >= int(advisory_day):
-                            opened = scan_day
-                            break
-                    except (TypeError, ValueError):
-                        if found:
-                            opened = scan_day
-                            break
-                default_sla = 10 if severity >= 90 else 30
+                default_sla = 7 if severity >= 90 else 30
                 # Explicit fix_by values are calendar-day deadlines; otherwise
                 # derive the deadline from the advisory's SLA duration.
                 fix_by = next((advisory[key] for key in
@@ -168,6 +155,7 @@ def _exposures():
                 result.append({"deployment_id": did, "package": name, "version": version,
                                "advisory_id": aid, "risk": risk, "opened_day": opened,
                                "fix_by": fix_by, "overdue": overdue, "exploited": is_exploited})
+    result.sort(key=lambda row: (str(row["deployment_id"]), str(row["advisory_id"]), str(row["package"])))
     return result
 
 class Handler(BaseHTTPRequestHandler):
@@ -177,6 +165,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, status, body):
+        key = getattr(_idempotency_context, "key", None)
+        fingerprint = getattr(_idempotency_context, "fingerprint", None)
+        if key is not None:
+            with _idempotency_lock:
+                _idempotency_cache[key] = (fingerprint, status, body)
+            _idempotency_context.key = None
         raw = json.dumps(body, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -254,6 +248,26 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body()
         except ValueError as e:
             return self._send(400, {"error": str(e)})
+        # Idempotency-Key makes mutation retries safe. The key is scoped to the
+        # authenticated caller and route; a changed request cannot silently
+        # reuse a prior mutation's result.
+        supplied_key = self.headers.get("Idempotency-Key")
+        if supplied_key is not None:
+            supplied_key = supplied_key.strip()
+            if not supplied_key or len(supplied_key) > 200:
+                return self._send(400, {"error": "invalid_idempotency_key"})
+            auth = self.headers.get("Authorization", "")
+            scope = auth[7:].strip() if auth.lower().startswith("bearer ") else "anonymous"
+            cache_key = (scope, path, supplied_key)
+            fingerprint = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            with _idempotency_lock:
+                cached = _idempotency_cache.get(cache_key)
+            if cached is not None:
+                if cached[0] != fingerprint:
+                    return self._send(409, {"error": "idempotency_key_reused"})
+                return self._send(cached[1], cached[2])
+            _idempotency_context.key = cache_key
+            _idempotency_context.fingerprint = fingerprint
         with _lock:
             if path == "/tokens":
                 if not self._fleet_auth("ops"):
@@ -301,9 +315,21 @@ class Handler(BaseHTTPRequestHandler):
                 _state.setdefault("plans", []).append(plan)
                 _save()
                 return self._send(201, {"plan": plan})
+            if path.startswith("/advisories/") and path.endswith("/exploited"):
+                if not (self._fleet_auth("feed") or self._fleet_auth("scanner")):
+                    return self._send(401, {"error": "unauthorized"})
+                advisory_id = path.split("/")[2]
+                event = dict(body)
+                event["advisory_id"] = advisory_id
+                _state.setdefault("events", {}).setdefault("exploited", []).append(event)
+                for advisory in _state.get("events", {}).get("advisories", []):
+                    if isinstance(advisory, dict) and str(advisory.get("advisory_id", advisory.get("id", ""))).casefold() == advisory_id.casefold():
+                        advisory["exploited"] = True
+                _save()
+                return self._send(200, {"status": "ok"})
             if path in ("/releases", "/advisories", "/exploited"):
-                role = "scanner" if path == "/exploited" else "feed"
-                if not self._fleet_auth(role):
+                authorized = (self._fleet_auth("feed") or self._fleet_auth("scanner")) if path == "/exploited" else self._fleet_auth("feed")
+                if not authorized:
                     return self._send(401, {"error": "unauthorized"})
                 _state.setdefault("events", {}).setdefault(path[1:], []).append(body)
                 _save()
