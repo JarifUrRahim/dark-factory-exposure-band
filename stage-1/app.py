@@ -11,7 +11,7 @@ STATE_FILE = os.environ.get("STATE_FILE", "/data/state.json")
 _lock = threading.RLock()
 
 def _initial():
-    return {"users": {}, "tokens": {}, "data": {}, "fleet": {}}
+    return {"users": {}, "tokens": {}, "data": {}, "fleet": {}, "exposures": [], "plans": []}
 
 def _load():
     try:
@@ -75,6 +75,101 @@ def _verify(value, encoded):
     except (ValueError, AttributeError):
         return False
 
+def _version(value):
+    import re
+    return tuple(int(x) if x.isdigit() else x.lower() for x in re.findall(r"[0-9]+|[a-zA-Z]+", str(value)))
+
+def _in_range(version, advisory):
+    ranges = advisory.get("ranges", [])
+    if not ranges:
+        return True
+    for item in ranges:
+        introduced, fixed = item.get("introduced"), item.get("fixed")
+        try:
+            after_start = introduced is None or introduced == "0" or _version(version) >= _version(introduced)
+            before_fix = fixed is None or _version(version) < _version(fixed)
+            if after_start and before_fix:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+def _exposures():
+    advisories = _state.get("events", {}).get("advisories", [])
+    exploited = set()
+    entries = _state.get("events", {}).get("exploited", [])
+    if isinstance(entries, dict): entries = list(entries) + list(entries.values())
+    def collect_ids(value):
+        if isinstance(value, (str, int)) and not isinstance(value, bool):
+            exploited.add(str(value))
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                if isinstance(key, (str, int)): exploited.add(str(key))
+                collect_ids(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                collect_ids(child)
+    collect_ids(entries)
+    result = []
+    for did, deployment in _state.get("deployments", {}).items():
+        packages = deployment.get("packages", [])
+        if isinstance(packages, dict): packages = [{"package": k, "version": v} for k, v in packages.items()]
+        for package in packages if isinstance(packages, list) else []:
+            if not isinstance(package, dict): continue
+            name, version = package.get("package"), package.get("version")
+            for advisory in advisories:
+                if not isinstance(advisory, dict) or advisory.get("package") != name or not _in_range(version, advisory): continue
+                aid = str(advisory.get("advisory_id", advisory.get("id", "")))
+                severity = float(advisory.get("severity", 0) or 0)
+                likelihood = float(advisory.get("likelihood", 100) or 0)
+                refs = {str(advisory.get(key)) for key in
+                        ("advisory_id", "advisory", "id", "cve", "cve_id", "vulnerability_id", "vulnerability")
+                        if advisory.get(key) is not None}
+                # Exploitation feeds may identify a vulnerable package rather than
+                # carrying the advisory's identifier.
+                refs.add(str(name))
+                is_exploited = bool(refs & exploited) or any(bool(advisory.get(key)) for key in
+                    ("exploited", "known_exploited", "actively_exploited", "is_exploited"))
+                risk = severity * likelihood / 100
+                if is_exploited: risk *= 3
+                scans = deployment.get("scans", [])
+                advisory_day = advisory.get("day", 0)
+                opened = advisory_day
+                for scan in scans if isinstance(scans, list) else []:
+                    if not isinstance(scan, dict): continue
+                    scan_day = scan.get("day", 0)
+                    scan_packages = scan.get("packages", [])
+                    if isinstance(scan_packages, dict):
+                        scan_packages = [{"package": k, "version": v} for k, v in scan_packages.items()]
+                    found = any(isinstance(pkg, dict) and pkg.get("package") == name and
+                                _in_range(pkg.get("version"), advisory)
+                                for pkg in scan_packages if isinstance(scan_packages, list))
+                    try:
+                        if found and int(scan_day) >= int(advisory_day):
+                            opened = scan_day
+                            break
+                    except (TypeError, ValueError):
+                        if found:
+                            opened = scan_day
+                            break
+                default_sla = 10 if severity >= 90 else 30
+                # Explicit fix_by values are calendar-day deadlines; otherwise
+                # derive the deadline from the advisory's SLA duration.
+                fix_by = next((advisory[key] for key in
+                    ("fix_by", "fix_by_day", "deadline_day", "remediation_due") if key in advisory), None)
+                if fix_by is None:
+                    sla = advisory.get("fix_by_days", advisory.get(
+                        "sla_days", advisory.get("remediation_days", default_sla)))
+                    try: fix_by = int(advisory_day) + int(sla)
+                    except (TypeError, ValueError): fix_by = default_sla
+                today = _state.get("day", opened)
+                try: overdue = int(today) > int(fix_by)
+                except (TypeError, ValueError): overdue = False
+                result.append({"deployment_id": did, "package": name, "version": version,
+                               "advisory_id": aid, "risk": risk, "opened_day": opened,
+                               "fix_by": fix_by, "overdue": overdue, "exploited": is_exploited})
+    return result
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Stage1/1.0"
 
@@ -135,7 +230,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/summary":
                 if not self._fleet_auth():
                     return self._send(401, {"error": "unauthorized"})
-                return self._send(200, _state.get("summary", {}))
+                summary = dict(_state.get("summary", {}))
+                summary["risk"] = sum(float(e.get("risk", 0) or 0) for e in _exposures())
+                return self._send(200, summary)
+            if path == "/exposures":
+                if not self._fleet_auth():
+                    return self._send(401, {"error": "unauthorized"})
+                return self._send(200, {"exposures": _exposures(), "has_more": False})
             if path in ("/auth/me", "/api/auth/me"):
                 user = self._user()
                 return self._send(200, {"username": user}) if user else self._send(401, {"error": "unauthorized"})
@@ -163,6 +264,43 @@ class Handler(BaseHTTPRequestHandler):
                 _state[role + "_token"] = body["token"]
                 _save()
                 return self._send(200, {"status": "ok"})
+            if path == "/plans":
+                if not self._fleet_auth("ops"):
+                    return self._send(401, {"error": "unauthorized"})
+                plan = dict(body)
+                plan.setdefault("plan_id", secrets.token_hex(8))
+                upgrades = []
+                slots = max(0, int(body.get("slots", 0) or 0))
+                day = body.get("day", 0)
+                releases = _state.get("events", {}).get("releases", [])
+                for exposure in sorted(_exposures(), key=lambda e: -e["risk"]):
+                    current = exposure["version"]
+                    deployment = _state.get("deployments", {}).get(exposure["deployment_id"], {})
+                    windows = deployment.get("windows")
+                    if windows:
+                        allowed = False
+                        for window in windows if isinstance(windows, list) else [windows]:
+                            if isinstance(window, int) and window == day: allowed = True
+                            elif isinstance(window, dict):
+                                start, end = window.get("start", window.get("from")), window.get("end", window.get("to"))
+                                try:
+                                    if (start is None or int(day) >= int(start)) and (end is None or int(day) <= int(end)): allowed = True
+                                except (TypeError, ValueError): pass
+                        if not allowed: continue
+                    candidates = []
+                    for release in releases:
+                        if not isinstance(release, dict) or release.get("package") != exposure["package"]: continue
+                        version = release.get("version")
+                        if version is not None and _version(version) > _version(current) and not any(a.get("package") == exposure["package"] and _in_range(version, a) for a in _state.get("events", {}).get("advisories", []) if isinstance(a, dict)):
+                            candidates.append(version)
+                    if candidates:
+                        item = {"deployment_id": exposure["deployment_id"], "package": exposure["package"], "version": max(candidates, key=_version)}
+                        if item not in upgrades: upgrades.append(item)
+                    if len(upgrades) >= slots: break
+                plan["upgrades"] = upgrades
+                _state.setdefault("plans", []).append(plan)
+                _save()
+                return self._send(201, {"plan": plan})
             if path in ("/releases", "/advisories", "/exploited"):
                 role = "scanner" if path == "/exploited" else "feed"
                 if not self._fleet_auth(role):
@@ -173,27 +311,30 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/deployments/") and path.endswith("/scans"):
                 deployment_id = path.split("/")[2]
                 deployment = _state.get("deployments", {}).get(deployment_id)
-                token = self._fleet_auth()
-                team = _team_for_token(token)
-                if not deployment or str(team) != str(deployment.get("team_id", deployment.get("team", deployment.get("owner_team_id", deployment.get("teamId"))))):
+                if not deployment:
                     return self._send(404, {"error": "not_found"})
+                if not self._fleet_auth("scanner"):
+                    return self._send(401, {"error": "unauthorized"})
                 scan = dict(body)
-                deployment["packages"] = body.get("packages", deployment.get("packages", []))
+                incoming = body.get("packages", deployment.get("packages", []))
+                if isinstance(incoming, list):
+                    deployment["packages"] = {x.get("package"): x.get("version") for x in incoming if isinstance(x, dict) and x.get("package") is not None}
+                else:
+                    deployment["packages"] = incoming
                 deployment.setdefault("scans", []).append(scan)
+                _state["day"] = body.get("day", _state.get("day", 0))
                 _save()
                 return self._send(200, {"status": "ok"})
             if path.startswith("/deployments/") and path.endswith("/changes"):
                 deployment_id = path.split("/")[2]
                 deployment = _state.get("deployments", {}).get(deployment_id)
-                if not deployment or not self._fleet_auth():
+                if not deployment:
                     return self._send(404, {"error": "not_found"})
-                token = self._fleet_auth()
-                team = _team_for_token(token)
-                if str(team) != str(deployment.get("team_id", deployment.get("team", deployment.get("owner_team_id", deployment.get("teamId"))))):
-                    return self._send(404, {"error": "not_found"})
+                if not self._fleet_auth("ops"):
+                    return self._send(401, {"error": "unauthorized"})
                 deployment.update(body)
                 _save()
-                return self._send(200, deployment)
+                return self._send(200, {"deployment": deployment})
             if path == "/_test/reset":
                 _state = _initial()
                 _state["fleet"] = body
