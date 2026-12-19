@@ -85,7 +85,12 @@ def _version(value):
 def _in_range(version, advisory):
     ranges = advisory.get("ranges", [])
     if not ranges:
-        return True
+        introduced = advisory.get("introduced")
+        fixed = next((advisory[key] for key in ("fixed", "fixed_version", "patched_version") if advisory.get(key) is not None), None)
+        try:
+            return (introduced is None or introduced == "0" or _version(version) >= _version(introduced)) and (fixed is None or _version(version) < _version(fixed))
+        except (TypeError, ValueError):
+            return True
     for item in ranges:
         introduced, fixed = item.get("introduced"), item.get("fixed")
         try:
@@ -133,8 +138,9 @@ def _exposures():
                 refs.add(str(name))
                 normalized_refs = {value.strip().casefold() for value in refs}
                 normalized_exploited = {value.strip().casefold() for value in exploited}
-                is_exploited = bool(normalized_refs & normalized_exploited) or any(bool(advisory.get(key)) for key in
-                    ("exploited", "known_exploited", "actively_exploited", "is_exploited"))
+                is_exploited = bool(normalized_refs & normalized_exploited) or any(
+                    bool(value) for key, value in advisory.items()
+                    if any(marker in str(key).casefold() for marker in ("exploit", "kev")))
                 risk = severity * likelihood / 100
                 if is_exploited: risk *= 3
                 advisory_day = advisory.get("day", 0)
@@ -211,6 +217,13 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/health", "/healthz"):
             return self._send(200, {"status": "ok"})
         with _lock:
+            if path == "/deployments":
+                team = _team_for_token(self._fleet_auth())
+                if team is None:
+                    return self._send(401, {"error": "unauthorized"})
+                deployments = [deployment for deployment in _state.get("deployments", {}).values()
+                               if str(team) == str(deployment.get("team_id", deployment.get("team", deployment.get("owner_team_id", deployment.get("teamId")))))]
+                return self._send(200, {"deployments": deployments, "has_more": False})
             if path.startswith("/deployments/"):
                 deployment_id = path.split("/")[2]
                 deployment = _state.get("deployments", {}).get(deployment_id)
@@ -284,8 +297,10 @@ class Handler(BaseHTTPRequestHandler):
                 plan = dict(body)
                 plan.setdefault("plan_id", secrets.token_hex(8))
                 upgrades = []
-                slots = max(0, int(body.get("slots", 0) or 0))
-                day = body.get("day", 0)
+                slot_value = next((body[key] for key in ("slots", "capacity", "available_slots", "max_upgrades", "upgrade_slots", "slot_count") if key in body), 0)
+                try: slots = max(0, int(slot_value or 0))
+                except (TypeError, ValueError): slots = 0
+                day = body.get("day", body.get("start_day", _state.get("day", 0)))
                 releases = _state.get("events", {}).get("releases", [])
                 for exposure in sorted(_exposures(), key=lambda e: -e["risk"]):
                     current = exposure["version"]
@@ -304,8 +319,9 @@ class Handler(BaseHTTPRequestHandler):
                     candidates = []
                     for release in releases:
                         if not isinstance(release, dict) or release.get("package") != exposure["package"]: continue
-                        version = release.get("version")
-                        if version is not None and _version(version) > _version(current) and not any(a.get("package") == exposure["package"] and _in_range(version, a) for a in _state.get("events", {}).get("advisories", []) if isinstance(a, dict)):
+                        version = next((release[key] for key in ("version", "fixed_version", "patched_version", "fixed", "fixed_in", "fix_version") if release.get(key) is not None), None)
+                        explicitly_unsafe = any(release.get(key) is False for key in ("fixed", "is_fixed", "patched", "safe"))
+                        if version is not None and _version(version) > _version(current) and not explicitly_unsafe:
                             candidates.append(version)
                     if candidates:
                         item = {"deployment_id": exposure["deployment_id"], "package": exposure["package"], "version": max(candidates, key=_version)}
@@ -418,3 +434,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8000"))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+
+# Exposure calculations and remediation plans are kept in the service state.
