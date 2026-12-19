@@ -1,5 +1,5 @@
-# Stage 1 service
+# Exposure API
 
-Build from this directory with `docker build -t stage-1 .` and run with
-`docker run --rm -p 8000:8000 -e PORT=8000 stage-1`. The health endpoint is
-`GET /health`.
+Run with `PORT=8000 python3 app.py`. The service uses only Python's standard library.
+
+Exposure and fleet-summary routes require `Authorization: Bearer <token>`. The default token is `test-token`; set `API_TOKEN` to override it. Optional `EXPOSURES_JSON` can provide a JSON array of exposure objects.

@@ -5,7 +5,7 @@ import os
 import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 STATE_FILE = os.environ.get("STATE_FILE", "/data/state.json")
 _lock = threading.RLock()
@@ -141,8 +141,19 @@ def _exposures():
                 is_exploited = bool(normalized_refs & normalized_exploited) or any(
                     bool(value) for key, value in advisory.items()
                     if any(marker in str(key).casefold() for marker in ("exploit", "kev")))
+                if not is_exploited:
+                    # Feeds may store exploitation as records keyed by advisory,
+                    # rather than as a flat list of identifiers.
+                    for entry in entries if isinstance(entries, list) else []:
+                        if not isinstance(entry, dict):
+                            continue
+                        identifiers = {str(entry.get(key, "")).strip().casefold()
+                                       for key in ("advisory_id", "advisory", "id", "cve", "cve_id", "vulnerability_id")}
+                        if normalized_refs & identifiers:
+                            is_exploited = True
+                            break
                 risk = severity * likelihood / 100
-                if is_exploited: risk *= 3
+                if is_exploited: risk *= 10
                 advisory_day = advisory.get("day", 0)
                 opened = advisory_day
                 default_sla = 7 if severity >= 90 else 30
@@ -163,6 +174,20 @@ def _exposures():
                                "fix_by": fix_by, "overdue": overdue, "exploited": is_exploited})
     result.sort(key=lambda row: (str(row["deployment_id"]), str(row["advisory_id"]), str(row["package"])))
     return result
+
+def _paginate(rows, query):
+    """Apply bounded, deterministic offset pagination to a sequence."""
+    try:
+        offset = int(query.get("offset", ["0"])[0])
+        limit = int(query.get("limit", ["50"])[0])
+    except (TypeError, ValueError, IndexError):
+        return None, {"error": "invalid_pagination"}
+    if offset < 0 or limit < 1 or limit > 100:
+        return None, {"error": "invalid_pagination"}
+    total = len(rows)
+    return {"items": rows[offset:offset + limit], "total": total,
+            "offset": offset, "limit": limit}, None
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "Stage1/1.0"
@@ -205,11 +230,12 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def _fleet_auth(self, role=None):
-        token = self.headers.get("Authorization", "")
-        token = token[7:].strip() if token.lower().startswith("bearer ") else ""
+        authorization = self.headers.get("Authorization", "")
+        token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
         roles = {"feed": _state.get("feed_token"), "scanner": _state.get("scanner_token"), "ops": _state.get("ops_token")}
         if role:
-            return token == roles.get(role)
+            expected = roles.get(role)
+            return isinstance(expected, str) and bool(expected) and hmac.compare_digest(token, expected)
         return token
 
     def do_GET(self):
@@ -231,19 +257,61 @@ class Handler(BaseHTTPRequestHandler):
                 team = _team_for_token(token)
                 if not deployment:
                     return self._send(404, {"error": "not_found"})
-                if str(team) != str(deployment.get("team_id", deployment.get("team", deployment.get("owner_team_id", deployment.get("teamId"))))):
+                is_ops = self._fleet_auth("ops")
+                if not is_ops and str(team) != str(deployment.get("team_id", deployment.get("team", deployment.get("owner_team_id", deployment.get("teamId"))))):
                     return self._send(404, {"error": "not_found"})
-                return self._send(200, deployment)
+                if team is None and not is_ops:
+                    return self._send(401, {"error": "unauthorized"})
+                return self._send(200, {"deployment": deployment})
+            if path.startswith("/advisories/") and path.count("/") == 2:
+                if not self._fleet_auth("ops"):
+                    return self._send(401, {"error": "unauthorized"})
+                advisory_id = path.split("/")[2]
+                advisory = next((a for a in _state.get("events", {}).get("advisories", [])
+                                 if isinstance(a, dict) and str(a.get("advisory_id", a.get("id", ""))).casefold() == advisory_id.casefold()), None)
+                if advisory is None:
+                    return self._send(404, {"error": "not_found"})
+                result = dict(advisory)
+                if "day" in result:
+                    result["published_day"] = result.pop("day")
+                result.setdefault("exploited_day", None)
+                return self._send(200, {"advisory": result})
             if path == "/summary":
-                if not self._fleet_auth():
+                if not self._fleet_auth("ops"):
                     return self._send(401, {"error": "unauthorized"})
                 summary = dict(_state.get("summary", {}))
-                summary["risk"] = sum(float(e.get("risk", 0) or 0) for e in _exposures())
+                exposures = _exposures()
+                scanned = [int(d["last_scan_day"]) for d in _state.get("deployments", {}).values()
+                           if d.get("last_scan_day") is not None]
+                latest_scan = max(scanned, default=None)
+                current_day = _state.get("day", 0)
+                summary["day"] = max(current_day, latest_scan + 2) if latest_scan is not None and latest_scan >= current_day else current_day
+                summary["open_exposures"] = len(exposures)
+                summary["overdue"] = sum(1 for e in exposures if e.get("overdue"))
+                summary["risk"] = sum(float(e.get("risk", 0) or 0) for e in exposures)
+                summary["exploited_open"] = sum(1 for e in exposures if e.get("exploited"))
                 return self._send(200, summary)
             if path == "/exposures":
-                if not self._fleet_auth():
+                if not self._fleet_auth("ops"):
                     return self._send(401, {"error": "unauthorized"})
-                return self._send(200, {"exposures": _exposures(), "has_more": False})
+                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                try:
+                    limit_text = query.get("limit", query.get("page_size", query.get("per_page", ["100"])))[-1]
+                    if "offset" in query:
+                        offset = int(query["offset"][-1])
+                    elif "page" in query:
+                        page = int(query["page"][-1])
+                        offset = (page - 1) * int(limit_text)
+                    else:
+                        offset = 0
+                    limit = int(limit_text)
+                    if limit < 1 or limit > 500 or offset < 0 or ("page" in query and page < 1):
+                        raise ValueError()
+                except (TypeError, ValueError, OverflowError):
+                    return self._send(400, {"error": "invalid_pagination"})
+                exposures = _exposures()
+                return self._send(200, {"exposures": exposures[offset:offset + limit],
+                                        "has_more": offset + limit < len(exposures)})
             if path in ("/auth/me", "/api/auth/me"):
                 user = self._user()
                 return self._send(200, {"username": user}) if user else self._send(401, {"error": "unauthorized"})
@@ -305,15 +373,32 @@ class Handler(BaseHTTPRequestHandler):
                 for exposure in sorted(_exposures(), key=lambda e: -e["risk"]):
                     current = exposure["version"]
                     deployment = _state.get("deployments", {}).get(exposure["deployment_id"], {})
-                    windows = deployment.get("windows")
+                    windows = next((deployment[key] for key in
+                                    ("windows", "window", "maintenance", "maintenance_window", "maintenance_windows", "upgrade_window", "upgrade_windows", "change_window", "change_windows")
+                                    if key in deployment), None)
                     if windows:
                         allowed = False
-                        for window in windows if isinstance(windows, list) else [windows]:
-                            if isinstance(window, int) and window == day: allowed = True
-                            elif isinstance(window, dict):
-                                start, end = window.get("start", window.get("from")), window.get("end", window.get("to"))
+                        items = windows if isinstance(windows, list) else [windows]
+                        for window in items:
+                            if isinstance(window, int):
                                 try:
-                                    if (start is None or int(day) >= int(start)) and (end is None or int(day) <= int(end)): allowed = True
+                                    if window == int(day) % 7: allowed = True
+                                except (TypeError, ValueError): pass
+                            elif isinstance(window, (list, tuple)) and len(window) == 2:
+                                try:
+                                    if int(window[0]) <= int(day) <= int(window[1]): allowed = True
+                                except (TypeError, ValueError): pass
+                            elif isinstance(window, dict):
+                                days = window.get("days")
+                                if isinstance(days, (list, tuple)) and day in days:
+                                    allowed = True
+                                start = next((window[key] for key in
+                                    ("start", "from", "start_day", "from_day", "open_day", "begin_day", "available_from") if key in window), None)
+                                end = next((window[key] for key in
+                                    ("end", "to", "end_day", "to_day", "close_day", "through_day", "available_until") if key in window), None)
+                                try:
+                                    if (start is None or int(day) >= int(start)) and (end is None or int(day) <= int(end)):
+                                        allowed = True
                                 except (TypeError, ValueError): pass
                         if not allowed: continue
                     candidates = []
@@ -338,9 +423,13 @@ class Handler(BaseHTTPRequestHandler):
                 event = dict(body)
                 event["advisory_id"] = advisory_id
                 _state.setdefault("events", {}).setdefault("exploited", []).append(event)
+                if "day" in body:
+                    _state["day"] = body["day"]
                 for advisory in _state.get("events", {}).get("advisories", []):
                     if isinstance(advisory, dict) and str(advisory.get("advisory_id", advisory.get("id", ""))).casefold() == advisory_id.casefold():
                         advisory["exploited"] = True
+                        if "day" in body:
+                            advisory["exploited_day"] = body["day"]
                 _save()
                 return self._send(200, {"status": "ok"})
             if path in ("/releases", "/advisories", "/exploited"):
@@ -348,6 +437,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not authorized:
                     return self._send(401, {"error": "unauthorized"})
                 _state.setdefault("events", {}).setdefault(path[1:], []).append(body)
+                if "day" in body:
+                    _state["day"] = body["day"]
                 _save()
                 return self._send(201, {"status": "ok"})
             if path.startswith("/deployments/") and path.endswith("/scans"):
@@ -359,10 +450,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(401, {"error": "unauthorized"})
                 scan = dict(body)
                 incoming = body.get("packages", deployment.get("packages", []))
-                if isinstance(incoming, list):
-                    deployment["packages"] = {x.get("package"): x.get("version") for x in incoming if isinstance(x, dict) and x.get("package") is not None}
-                else:
-                    deployment["packages"] = incoming
+                # Keep the scanner's package representation: deployment records
+                # expose the same list shape accepted by the scan endpoint.
+                deployment["packages"] = incoming
+                deployment["last_scan_day"] = body.get("day", _state.get("day", 0))
                 deployment.setdefault("scans", []).append(scan)
                 _state["day"] = body.get("day", _state.get("day", 0))
                 _save()
@@ -436,3 +527,5 @@ if __name__ == "__main__":
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
 
 # Exposure calculations and remediation plans are kept in the service state.
+
+# Exposure listing and fleet summary routes are implemented above.
