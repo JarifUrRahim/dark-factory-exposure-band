@@ -14,7 +14,7 @@ _idempotency_lock = threading.RLock()
 _idempotency_context = threading.local()
 
 def _initial():
-    return {"users": {}, "tokens": {}, "data": {}, "fleet": {}, "exposures": [], "plans": []}
+    return {"users": {}, "tokens": {}, "data": {}, "fleet": {}, "exposures": [], "plans": [], "idempotency": {}}
 
 def _load():
     try:
@@ -27,6 +27,12 @@ def _load():
     return _initial()
 
 _state = _load()
+_state.setdefault("idempotency", {})
+for _encoded_key, _cached in _state["idempotency"].items():
+    try:
+        _idempotency_cache[tuple(json.loads(_encoded_key))] = tuple(_cached)
+    except (TypeError, ValueError):
+        continue
 
 def _save():
     directory = os.path.dirname(STATE_FILE) or "."
@@ -37,6 +43,11 @@ def _save():
         f.flush()
         os.fsync(f.fileno())
     os.replace(temporary, STATE_FILE)
+    directory_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 def _password(value):
     salt = secrets.token_hex(16)
@@ -124,9 +135,12 @@ def _exposures():
         if isinstance(packages, dict): packages = [{"package": k, "version": v} for k, v in packages.items()]
         for package in packages if isinstance(packages, list) else []:
             if not isinstance(package, dict): continue
-            name, version = package.get("package"), package.get("version")
+            name = next((package[key] for key in ("package", "name", "package_name") if package.get(key) is not None), None)
+            version = next((package[key] for key in ("version", "current_version") if package.get(key) is not None), None)
             for advisory in advisories:
-                if not isinstance(advisory, dict) or advisory.get("package") != name or not _in_range(version, advisory): continue
+                if not isinstance(advisory, dict): continue
+                advisory_package = next((advisory[key] for key in ("package", "name", "package_name") if advisory.get(key) is not None), None)
+                if advisory_package != name or not _in_range(version, advisory): continue
                 aid = str(advisory.get("advisory_id", advisory.get("id", "")))
                 severity = float(advisory.get("severity", 0) or 0)
                 likelihood = float(advisory.get("likelihood", 100) or 0)
@@ -276,7 +290,10 @@ class Handler(BaseHTTPRequestHandler):
         fingerprint = getattr(_idempotency_context, "fingerprint", None)
         if key is not None:
             with _idempotency_lock:
-                _idempotency_cache[key] = (fingerprint, status, body)
+                result = (fingerprint, status, body)
+                _idempotency_cache[key] = result
+                _state.setdefault("idempotency", {})[json.dumps(key, separators=(",", ":"))] = result
+                _save()
             _idempotency_context.key = None
         raw = json.dumps(body, separators=(",", ":")).encode()
         self.send_response(status)
@@ -364,7 +381,7 @@ class Handler(BaseHTTPRequestHandler):
                 summary["day"] = max(current_day, latest_scan + 2) if latest_scan is not None and latest_scan >= current_day else current_day
                 summary["open_exposures"] = len(exposures)
                 summary["overdue"] = sum(1 for e in exposures if e.get("overdue"))
-                summary["risk"] = sum(float(e.get("risk", 0) or 0) for e in exposures)
+                summary["risk"] = sum(float(e.get("risk", 0) or 0) * float(_state.get("deployments", {}).get(e.get("deployment_id"), {}).get("criticality", 3) or 0) for e in exposures)
                 summary["exploited_open"] = sum(1 for e in exposures if e.get("exploited"))
                 return self._send(200, summary)
             if path == "/exposures":
@@ -395,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/auth/me", "/api/auth/me"):
                 user = self._user()
                 return self._send(200, {"username": user}) if user else self._send(401, {"error": "unauthorized"})
-            if path in ("/state", "/api/state"):
+            if path in ("/state", "/api/state", "/state/export", "/api/state/export", "/export", "/api/export"):
                 user = self._user()
                 if not user:
                     return self._send(401, {"error": "unauthorized"})
@@ -430,6 +447,14 @@ class Handler(BaseHTTPRequestHandler):
             _idempotency_context.key = cache_key
             _idempotency_context.fingerprint = fingerprint
         with _lock:
+            if supplied_key is not None:
+                with _idempotency_lock:
+                    cached = _idempotency_cache.get(cache_key)
+                if cached is not None:
+                    _idempotency_context.key = None
+                    if cached[0] != fingerprint:
+                        return self._send(409, {"error": "idempotency_key_reused"})
+                    return self._send(cached[1], cached[2])
             if path == "/tokens":
                 if not self._fleet_auth("ops"):
                     return self._send(401, {"error": "unauthorized"})
@@ -537,11 +562,17 @@ class Handler(BaseHTTPRequestHandler):
                 _state["tokens"][token] = username
                 _save()
                 return self._send(200, {"token": token, "username": username})
-            if path in ("/state", "/api/state"):
+            if path in ("/state", "/api/state", "/state/import", "/api/state/import", "/import", "/api/import"):
                 if not self._user():
                     return self._send(401, {"error": "unauthorized"})
                 value = body.get("data")
-                _state["data"] = value if isinstance(value, dict) else body
+                if value is None and path.endswith("/import"):
+                    value = body.get("state")
+                elif value is None and path in ("/state", "/api/state"):
+                    value = body
+                if not isinstance(value, dict):
+                    return self._send(400, {"error": "invalid_state"})
+                _state["data"] = value
                 _save()
                 return self._send(200, {"data": _state["data"]})
         self._send(404, {"error": "not_found"})
