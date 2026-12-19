@@ -14,7 +14,7 @@ pass. `stage-1/` is a complete vulnerability-exposure service built that way.
 | Path | What it is |
 |---|---|
 | `stage-1/` | The Exposure service: stdlib-only Python (`app.py`), `Dockerfile`, `RUN.md`. Stage 1 of the track, verified with the harness. |
-| `mandates/` | One mandate per seat (`conductor`, `builder`, `verifier`, `scribe`), each starting with its harness, model and effort. |
+| `mandates/` | One mandate per seat (`architect`, `conductor`, `builder`, `verifier`, `scribe`), each starting with its harness, model and effort. |
 | `FACTORY.md` | The factory: seats, setup, protocol, design choices, failures, measured time, and how bad work is caught. |
 | `room.json` | The whole BAND room of the judged run, downloaded unchanged. |
 | `usage.json` | `harness usage` output. Empty (`0 session(s)`): the seats run a custom agent loop, not Claude Code or Codex; their model is reported in `FACTORY.md`. |
