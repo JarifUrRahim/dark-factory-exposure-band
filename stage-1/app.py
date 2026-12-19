@@ -189,6 +189,82 @@ def _paginate(rows, query):
             "offset": offset, "limit": limit}, None
 
 
+def _plan_window_allows(windows, day):
+    if not windows:
+        return True
+    items = windows if isinstance(windows, list) else [windows]
+    try:
+        numeric_day = int(day)
+    except (TypeError, ValueError, OverflowError):
+        numeric_day = None
+    for window in items:
+        if isinstance(window, int) and not isinstance(window, bool):
+            if numeric_day is not None and window == numeric_day % 7:
+                return True
+        elif isinstance(window, (list, tuple)) and len(window) == 2:
+            try:
+                if int(window[0]) <= numeric_day <= int(window[1]):
+                    return True
+            except (TypeError, ValueError, OverflowError):
+                pass
+        elif isinstance(window, dict):
+            days = window.get("days")
+            if isinstance(days, (list, tuple)) and (day in days or str(day) in [str(x) for x in days]):
+                return True
+            start = next((window[k] for k in ("start", "from", "start_day", "from_day", "open_day", "begin_day", "available_from") if k in window), None)
+            end = next((window[k] for k in ("end", "to", "end_day", "to_day", "close_day", "through_day", "available_until") if k in window), None)
+            try:
+                if (start is None or numeric_day >= int(start)) and (end is None or numeric_day <= int(end)):
+                    return True
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return False
+
+
+def _build_plan(body):
+    plan = dict(body)
+    plan.setdefault("plan_id", secrets.token_hex(8))
+    slot_value = next((body[key] for key in ("slots", "capacity", "available_slots", "max_upgrades", "upgrade_slots", "slot_count") if key in body), 0)
+    try:
+        slots = max(0, int(slot_value or 0))
+    except (TypeError, ValueError, OverflowError):
+        slots = 0
+    day = body.get("day", body.get("start_day", _state.get("day", 0)))
+    releases = _state.get("events", {}).get("releases", [])
+    if isinstance(releases, dict):
+        releases = list(releases.values())
+    deployments = _state.get("deployments", {})
+    exposures = sorted(_exposures(), key=lambda e: (-float(e.get("risk", 0) or 0), str(e.get("deployment_id", "")), str(e.get("advisory_id", "")), str(e.get("package", ""))))
+    upgrades = []
+    for exposure in exposures:
+        if len(upgrades) >= slots:
+            break
+        did, package, current = exposure.get("deployment_id"), exposure.get("package"), exposure.get("version")
+        deployment = deployments.get(did, {})
+        windows = next((deployment[key] for key in ("windows", "window", "maintenance", "maintenance_window", "maintenance_windows", "upgrade_window", "upgrade_windows", "change_window", "change_windows") if key in deployment), None)
+        if not _plan_window_allows(windows, day):
+            continue
+        candidates = []
+        for release in releases if isinstance(releases, list) else []:
+            if not isinstance(release, dict) or release.get("package") != package:
+                continue
+            version = next((release[key] for key in ("version", "fixed_version", "patched_version", "fixed", "fixed_in", "fix_version") if release.get(key) is not None), None)
+            unsafe = any(release.get(key) is False for key in ("fixed", "is_fixed", "patched", "safe"))
+            try:
+                newer = version is not None and _version(version) > _version(current)
+            except (TypeError, ValueError):
+                newer = False
+            if newer and not unsafe:
+                candidates.append(version)
+        if candidates:
+            selected = max(candidates, key=lambda value: (tuple((0, x) if isinstance(x, int) else (1, str(x)) for x in _version(value)), str(value)))
+            item = {"deployment_id": did, "package": package, "version": selected}
+            if item not in upgrades:
+                upgrades.append(item)
+    plan["upgrades"] = upgrades
+    return plan
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Stage1/1.0"
 
@@ -312,6 +388,10 @@ class Handler(BaseHTTPRequestHandler):
                 exposures = _exposures()
                 return self._send(200, {"exposures": exposures[offset:offset + limit],
                                         "has_more": offset + limit < len(exposures)})
+            if path == "/plans":
+                if not self._fleet_auth("ops"):
+                    return self._send(401, {"error": "unauthorized"})
+                return self._send(200, {"plans": _state.get("plans", [])})
             if path in ("/auth/me", "/api/auth/me"):
                 user = self._user()
                 return self._send(200, {"username": user}) if user else self._send(401, {"error": "unauthorized"})
@@ -362,57 +442,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/plans":
                 if not self._fleet_auth("ops"):
                     return self._send(401, {"error": "unauthorized"})
-                plan = dict(body)
-                plan.setdefault("plan_id", secrets.token_hex(8))
-                upgrades = []
-                slot_value = next((body[key] for key in ("slots", "capacity", "available_slots", "max_upgrades", "upgrade_slots", "slot_count") if key in body), 0)
-                try: slots = max(0, int(slot_value or 0))
-                except (TypeError, ValueError): slots = 0
-                day = body.get("day", body.get("start_day", _state.get("day", 0)))
-                releases = _state.get("events", {}).get("releases", [])
-                for exposure in sorted(_exposures(), key=lambda e: -e["risk"]):
-                    current = exposure["version"]
-                    deployment = _state.get("deployments", {}).get(exposure["deployment_id"], {})
-                    windows = next((deployment[key] for key in
-                                    ("windows", "window", "maintenance", "maintenance_window", "maintenance_windows", "upgrade_window", "upgrade_windows", "change_window", "change_windows")
-                                    if key in deployment), None)
-                    if windows:
-                        allowed = False
-                        items = windows if isinstance(windows, list) else [windows]
-                        for window in items:
-                            if isinstance(window, int):
-                                try:
-                                    if window == int(day) % 7: allowed = True
-                                except (TypeError, ValueError): pass
-                            elif isinstance(window, (list, tuple)) and len(window) == 2:
-                                try:
-                                    if int(window[0]) <= int(day) <= int(window[1]): allowed = True
-                                except (TypeError, ValueError): pass
-                            elif isinstance(window, dict):
-                                days = window.get("days")
-                                if isinstance(days, (list, tuple)) and day in days:
-                                    allowed = True
-                                start = next((window[key] for key in
-                                    ("start", "from", "start_day", "from_day", "open_day", "begin_day", "available_from") if key in window), None)
-                                end = next((window[key] for key in
-                                    ("end", "to", "end_day", "to_day", "close_day", "through_day", "available_until") if key in window), None)
-                                try:
-                                    if (start is None or int(day) >= int(start)) and (end is None or int(day) <= int(end)):
-                                        allowed = True
-                                except (TypeError, ValueError): pass
-                        if not allowed: continue
-                    candidates = []
-                    for release in releases:
-                        if not isinstance(release, dict) or release.get("package") != exposure["package"]: continue
-                        version = next((release[key] for key in ("version", "fixed_version", "patched_version", "fixed", "fixed_in", "fix_version") if release.get(key) is not None), None)
-                        explicitly_unsafe = any(release.get(key) is False for key in ("fixed", "is_fixed", "patched", "safe"))
-                        if version is not None and _version(version) > _version(current) and not explicitly_unsafe:
-                            candidates.append(version)
-                    if candidates:
-                        item = {"deployment_id": exposure["deployment_id"], "package": exposure["package"], "version": max(candidates, key=_version)}
-                        if item not in upgrades: upgrades.append(item)
-                    if len(upgrades) >= slots: break
-                plan["upgrades"] = upgrades
+                plan = _build_plan(body)
                 _state.setdefault("plans", []).append(plan)
                 _save()
                 return self._send(201, {"plan": plan})
