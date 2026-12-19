@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
-COPY app.py .
+COPY app.py ./app.py
 ENV PORT=8000
 EXPOSE 8000
-CMD ["python", "app.py"]
+CMD ["python3", "app.py"]
