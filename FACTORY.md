@@ -118,6 +118,12 @@ Conductor as `STATUS`, which re-dispatches the slice as a new attempt with a fre
   dropped and the Conductor stayed silent; nothing was built. Fixed by reading
   `configurable.thread_id` through `langgraph.config.get_config()`, verified with a live graph
   run and a unit test before the run that counted.
+- **The Conductor's closing report was rejected by BAND.** At the end of the judged run the
+  Conductor sent "S6 merged at 916bdfb. All stages merged." together with a STATE block, but
+  the mentions list contained the Conductor's own handle and the platform refused the message
+  (`422 cannot_mention_self`). The room therefore ends on the Verifier's `VERDICT S6: PASS`
+  with the gate evidence; the ledger and the six merge commits on `main` show the same result.
+  The fix is to drop a seat's own id from its mentions, which the factory now does.
 - **Two Builder self-blocks in the judged run.** S1 attempt 1 blocked after 3 steps and S4
   attempt 1 after 89 steps: the model repeated the same action three times. The Conductor
   re-dispatched both; the second attempt passed both times. This is the factory recovering
